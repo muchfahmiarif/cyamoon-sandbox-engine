@@ -1,0 +1,23 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Build output
+/bin/
+
+# Runtime state (SQLite DB + sandbox work dirs)
+/data/
+
+# Test / coverage artifacts
+*.test
+coverage.out
+*.out
+
+# Logs
+*.log
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/

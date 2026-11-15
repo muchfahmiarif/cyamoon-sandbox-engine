@@ -17,6 +17,7 @@ import (
 	"sandbox-engine/internal/engine"
 	"sandbox-engine/internal/export"
 	"sandbox-engine/internal/mail"
+	"sandbox-engine/internal/merchsync"
 	"sandbox-engine/internal/storage"
 )
 
@@ -75,9 +76,17 @@ func main() {
 	eng.ReconcileOrphans(ctx)
 
 	publisher := engine.NewPublisher(cfg, store, eng, st)
-	exporter := export.New(cfg, store, st, mail.New(cfg))
+	exporter := export.New(cfg, store, st, mail.New(cfg), eng)
 
 	go engine.RunSweeper(ctx, cfg, store, eng, st)
+
+	// Storefront merchandising pull (names/prices/thumbs/active from the
+	// cyamoon backend). Disabled unless CYAMOON_URL + CYAMOON_SYNC_TOKEN set.
+	if ms := merchsync.New(cfg, store); ms != nil {
+		go ms.Run(ctx)
+	} else {
+		log.Printf("merch sync disabled (set CYAMOON_URL + CYAMOON_SYNC_TOKEN to enable)")
+	}
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -95,6 +104,15 @@ func main() {
 	log.Printf("engine listening on %s (runtime=%s max_active=%d ttl=%dm base=%s)",
 		cfg.HTTPAddr, orDefault(cfg.DockerRuntime, "daemon-default"),
 		cfg.MaxActive, cfg.SandboxTTLMinutes, cfg.BaseDomain)
+	// Print the resolved storage paths: they are absolute now, so a wrong
+	// .env or a surprise cwd shows up here instead of as an empty UI.
+	log.Printf("engine storage: db=%s data=%s", cfg.DBPath, cfg.DataDir)
+	if config.InContainer() {
+		// Sandbox /work dirs are bind-mounted from DataDir, and the daemon
+		// resolves bind sources on the HOST — so this path must exist on the
+		// host too, at the same location (see docker-compose.prod.yml).
+		log.Printf("engine: running in a container — %s must be a host path mounted at the same location", cfg.DataDir)
+	}
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("http: %v", err)
 	}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"sandbox-engine/internal/config"
@@ -24,11 +25,21 @@ type Server struct {
 	pub   *engine.Publisher
 	exp   *export.Exporter
 	st    *storage.Storage
+
+	// In-memory template listing. Every templates-table write (publish status
+	// flips, merch sync, create) marks it dirty via the store's change hook,
+	// so a steady-state listing costs zero SQLite reads — the request path
+	// only pays one atomic load for the dirty flag.
+	tplSnap  atomic.Pointer[[]db.Template]
+	tplDirty atomic.Bool
 }
 
 func New(cfg *config.Config, store *db.Store, eng *engine.Engine, pub *engine.Publisher,
 	exp *export.Exporter, st *storage.Storage) *Server {
-	return &Server{cfg: cfg, store: store, eng: eng, pub: pub, exp: exp, st: st}
+	s := &Server{cfg: cfg, store: store, eng: eng, pub: pub, exp: exp, st: st}
+	s.tplDirty.Store(true)
+	store.SetTemplatesChangedHook(func() { s.tplDirty.Store(true) })
+	return s
 }
 
 func (s *Server) Routes() http.Handler {

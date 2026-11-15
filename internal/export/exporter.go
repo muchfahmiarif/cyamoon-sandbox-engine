@@ -21,15 +21,25 @@ import (
 	"sandbox-engine/internal/storage"
 )
 
+// PhaseRecorder is the slice of the engine the exporter needs for the
+// console's live stage display. Satisfied by *engine.Engine; kept as an
+// interface so export does not import engine (which imports export in tests).
+type PhaseRecorder interface {
+	SetPhase(id, phase string)
+	ClearPhase(id string)
+}
+
 type Exporter struct {
 	cfg    *config.Config
 	store  *db.Store
 	st     *storage.Storage
 	mailer *mail.Mailer
+	// eng provides the transient phase telemetry shown in the web console.
+	eng PhaseRecorder
 }
 
-func New(cfg *config.Config, store *db.Store, st *storage.Storage, mailer *mail.Mailer) *Exporter {
-	return &Exporter{cfg: cfg, store: store, st: st, mailer: mailer}
+func New(cfg *config.Config, store *db.Store, st *storage.Storage, mailer *mail.Mailer, eng PhaseRecorder) *Exporter {
+	return &Exporter{cfg: cfg, store: store, st: st, mailer: mailer, eng: eng}
 }
 
 // StartExport marks the sandbox as exporting, inserts an export row, and
@@ -72,6 +82,7 @@ func (x *Exporter) build(ctx context.Context, e *db.Export, user *db.User, token
 		log.Printf("export %d: FAILED: %s", e.ID, msg)
 		_ = x.store.SetExportStatus(e.ID, "failed")
 		_ = x.store.SetSandboxStatus(e.SandboxID, "running")
+		x.eng.ClearPhase(e.SandboxID)
 	}
 
 	workDir := filepath.Join(x.cfg.DataDir, "sandboxes", e.SandboxID, "work")
@@ -80,6 +91,7 @@ func (x *Exporter) build(ctx context.Context, e *db.Export, user *db.User, token
 		return
 	}
 
+	x.eng.SetPhase(e.SandboxID, "packing your files")
 	if err := x.upload(ctx, e, workDir); err != nil {
 		fail(err.Error())
 		return
@@ -89,6 +101,7 @@ func (x *Exporter) build(ctx context.Context, e *db.Export, user *db.User, token
 		return
 	}
 	_ = x.store.SetSandboxStatus(e.SandboxID, "running")
+	x.eng.SetPhase(e.SandboxID, "serving")
 
 	link := x.cfg.PublicBaseURL + "/d/" + token
 	subject := "Your exported project is ready"

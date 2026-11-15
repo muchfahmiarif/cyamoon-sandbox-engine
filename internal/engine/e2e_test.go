@@ -53,7 +53,7 @@ func TestSandboxE2E(t *testing.T) {
 	ctx := context.Background()
 
 	// --- build the template image exactly as the publisher does ---
-	if err := eng.EnsureImage(ctx, cfg.SandboxBaseImage); err != nil {
+	if err := eng.EnsureImage(ctx, cfg.SandboxBaseImage, func(string) {}); err != nil {
 		t.Skipf("sandbox-base image missing: %v", err)
 	}
 	tmp := t.TempDir()
@@ -165,7 +165,7 @@ func TestSandboxE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exp := export.New(cfg, store, nil, mail.New(cfg))
+	exp := export.New(cfg, store, nil, mail.New(cfg), eng)
 	if _, _, err := exp.StartExport(ctx, sb, user); err != nil {
 		t.Logf("export start error (acceptable): %v", err)
 	}

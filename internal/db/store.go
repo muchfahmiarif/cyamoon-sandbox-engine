@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -29,8 +30,22 @@ type Template struct {
 	Status        string `json:"status"`
 	StatusMessage string `json:"status_message"`
 	PriceCents    int64  `json:"price_cents"`
-	CreatedAt     int64  `json:"created_at"`
-	UpdatedAt     int64  `json:"updated_at"`
+	// Storefront merchandising, synced from the cyamoon backend. Image stays
+	// the runtime container ref; ThumbURL is the listing cover/screenshot.
+	Active    bool   `json:"active"`
+	ThumbURL  string `json:"thumb_url"`
+	CreatedAt int64  `json:"created_at"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+// MerchEntry is one storefront product as the backend serves it on
+// GET /api/internal/templates (mirrors TemplateSyncEntry in routes/internal.ts).
+type MerchEntry struct {
+	Slug       string `json:"slug"`
+	Name       string `json:"name"`
+	PriceCents int64  `json:"price_cents"`
+	ThumbURL   string `json:"thumb_url"`
+	Active     bool   `json:"active"`
 }
 
 type Sandbox struct {
@@ -204,12 +219,15 @@ func (s *Store) CreateTemplate(t *Template) error {
 	}
 	t.ID, _ = res.LastInsertId()
 	t.CreatedAt, t.UpdatedAt = now, now
+	t.Active, t.ThumbURL = true, "" // schema defaults; mirrored in the struct
+	s.notifyTemplatesChanged()
 	return nil
 }
 
 func (s *Store) ListTemplates() ([]Template, error) {
 	rows, err := s.db.Query(`
-		SELECT id, slug, name, image, source_key, status, status_message, price_cents, created_at, updated_at
+		SELECT id, slug, name, image, source_key, status, status_message, price_cents,
+		       active, thumb_url, created_at, updated_at
 		FROM templates ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -218,8 +236,7 @@ func (s *Store) ListTemplates() ([]Template, error) {
 	var out []Template
 	for rows.Next() {
 		var t Template
-		if err := rows.Scan(&t.ID, &t.Slug, &t.Name, &t.Image, &t.SourceKey,
-			&t.Status, &t.StatusMessage, &t.PriceCents, &t.CreatedAt, &t.UpdatedAt); err != nil {
+		if err := scanTemplate(rows.Scan, &t); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -229,20 +246,32 @@ func (s *Store) ListTemplates() ([]Template, error) {
 
 func (s *Store) GetTemplateBySlug(slug string) (*Template, error) {
 	t := &Template{}
-	err := s.db.QueryRow(`
-		SELECT id, slug, name, image, source_key, status, status_message, price_cents, created_at, updated_at
-		FROM templates WHERE slug = ?`, slug).
-		Scan(&t.ID, &t.Slug, &t.Name, &t.Image, &t.SourceKey,
-			&t.Status, &t.StatusMessage, &t.PriceCents, &t.CreatedAt, &t.UpdatedAt)
+	err := scanTemplate(s.db.QueryRow(`
+		SELECT id, slug, name, image, source_key, status, status_message, price_cents,
+		       active, thumb_url, created_at, updated_at
+		FROM templates WHERE slug = ?`, slug).Scan, t)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return t, err
 }
 
+// scanTemplate adapts a *Row/*Rows Scan into the shared column order.
+func scanTemplate(scan func(dest ...any) error, t *Template) error {
+	var active int
+	err := scan(&t.ID, &t.Slug, &t.Name, &t.Image, &t.SourceKey,
+		&t.Status, &t.StatusMessage, &t.PriceCents, &active, &t.ThumbURL,
+		&t.CreatedAt, &t.UpdatedAt)
+	t.Active = active == 1
+	return err
+}
+
 func (s *Store) SetTemplateStatus(id int64, status, message string) error {
 	_, err := s.db.Exec(`UPDATE templates SET status = ?, status_message = ?, updated_at = ? WHERE id = ?`,
 		status, message, time.Now().Unix(), id)
+	if err == nil {
+		s.notifyTemplatesChanged()
+	}
 	return err
 }
 
@@ -258,6 +287,9 @@ func (s *Store) DevUpsertTemplateReady(slug, name, image string) error {
 			name = excluded.name, image = excluded.image, status = 'ready',
 			status_message = '', updated_at = excluded.updated_at`,
 		slug, name, image, now, now)
+	if err == nil {
+		s.notifyTemplatesChanged()
+	}
 	return err
 }
 
@@ -497,6 +529,85 @@ func (s *Store) ListExportsExpired(now int64) ([]Export, error) {
 func (s *Store) ResetStuckExports() error {
 	_, err := s.db.Exec(`UPDATE exports SET status = 'failed' WHERE status = 'building'`)
 	return err
+}
+
+// ---------------------------------------------------------------------------
+// templates: change hook + storefront merchandising sync
+
+// SetTemplatesChangedHook registers fn to run after any templates-table write
+// (publish status flips, merch sync, create). Only one consumer — the API
+// server — so a plain field is enough.
+func (s *Store) SetTemplatesChangedHook(fn func()) { s.templatesChanged = fn }
+
+func (s *Store) notifyTemplatesChanged() {
+	if s.templatesChanged != nil {
+		s.templatesChanged()
+	}
+}
+
+// SyncMerch applies storefront merchandising from the cyamoon backend onto
+// matching template rows: name, price, thumb_url and active only — never
+// status/source_key/image, which stay engine-owned. Update-only by design:
+// slugs the engine doesn't know are skipped (new templates arrive via the
+// publish/prebuilt flows; a template must be runnable before it is listable).
+//
+// Best-hit shape: one SELECT of the existing rows, an in-memory diff, then a
+// single transaction whose writes touch only changed fields — one fsync per
+// sync regardless of catalog size, and typically zero writes because the
+// caller's ETag revalidation already short-circuited unchanged catalogs.
+// Returns the number of rows updated.
+func (s *Store) SyncMerch(ctx context.Context, entries []MerchEntry) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() // no-op after Commit
+
+	rows, err := tx.QueryContext(ctx, `SELECT slug, name, price_cents, thumb_url, active FROM templates`)
+	if err != nil {
+		return 0, err
+	}
+	current := make(map[string]MerchEntry, len(entries))
+	for rows.Next() {
+		var e MerchEntry
+		var active int
+		if err := rows.Scan(&e.Slug, &e.Name, &e.PriceCents, &e.ThumbURL, &active); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		e.Active = active == 1
+		current[e.Slug] = e
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	changed := 0
+	for _, e := range entries {
+		if e.Slug == "" {
+			continue
+		}
+		if cur, ok := current[e.Slug]; !ok || cur == e {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE templates
+			SET name = ?, price_cents = ?, thumb_url = ?, active = ?, updated_at = ?
+			WHERE slug = ?`,
+			e.Name, e.PriceCents, e.ThumbURL, boolInt(e.Active), time.Now().Unix(), e.Slug); err != nil {
+			return 0, err
+		}
+		changed++
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if changed > 0 {
+		s.notifyTemplatesChanged()
+	}
+	return changed, nil
 }
 
 // ---------------------------------------------------------------------------

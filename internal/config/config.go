@@ -1,10 +1,25 @@
 // Package config loads engine configuration from the environment.
+//
+// Values come from, in order of precedence:
+//
+//  1. the process environment (a container's env_file, `KEY=val ./engine`, ...)
+//  2. the first .env found in the working directory, the executable's
+//     directory, or the executable's parent directory
+//
+// The .env lookup makes the binary independent of where it was started from:
+// `./bin/engine` (cwd = engine/) and `cd bin && ./engine` (cwd = engine/bin/)
+// both pick up engine/.env. Relative storage paths are resolved against that
+// .env's directory, so "./data" means the same thing either way.
 package config
 
 import (
+	"bufio"
+	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -27,6 +42,10 @@ type Config struct {
 
 	DockerRuntime    string
 	SandboxBaseImage string
+	// SandboxBindHost is the interface sandbox ports are published on. Empty
+	// means "auto": loopback on a bare host, the container network gateway
+	// inside a container (so probes and the web preview proxy can reach it).
+	SandboxBindHost string
 
 	S4Endpoint  string
 	S4Bucket    string
@@ -47,10 +66,20 @@ type Config struct {
 
 	DemoUserEmail string
 	DemoAPIToken  string
+
+	// Storefront merchandising sync (see internal/merchsync): pull names,
+	// prices, thumbnails and active flags from the cyamoon backend into
+	// SQLite. Empty URL or token disables the loop.
+	CyamoonURL        string
+	CyamoonSyncToken  string
+	MerchSyncInterval time.Duration
+	MerchSyncTimeout  time.Duration
 }
 
 func Load() *Config {
-	return &Config{
+	dotenvDir := loadDotEnv()
+
+	cfg := &Config{
 		HTTPAddr:      getStr("ENGINE_HTTP_ADDR", ":8080"),
 		PublicBaseURL: getStr("PUBLIC_BASE_URL", "http://localhost:8080"),
 		BaseDomain:    getStr("BASE_DOMAIN", "sandbox.localhost"),
@@ -69,6 +98,7 @@ func Load() *Config {
 
 		DockerRuntime:    getStr("DOCKER_RUNTIME", "runsc"),
 		SandboxBaseImage: getStr("SANDBOX_BASE_IMAGE", "sandbox-base:latest"),
+		SandboxBindHost:  getStr("SANDBOX_BIND_HOST", ""),
 
 		S4Endpoint:  getStr("S4_ENDPOINT", ""),
 		S4Bucket:    getStr("S4_BUCKET", ""),
@@ -89,7 +119,146 @@ func Load() *Config {
 
 		DemoUserEmail: getStr("DEMO_USER_EMAIL", "demo@example.com"),
 		DemoAPIToken:  getStr("DEMO_API_TOKEN", ""),
+
+		CyamoonURL:        getStr("CYAMOON_URL", ""),
+		CyamoonSyncToken:  getStr("CYAMOON_SYNC_TOKEN", ""),
+		MerchSyncInterval: getDur("MERCH_SYNC_INTERVAL", 5*time.Minute),
+		MerchSyncTimeout:  getDur("MERCH_SYNC_TIMEOUT", 5*time.Second),
 	}
+
+	// Resolve the two storage paths exactly once, here. Everything downstream
+	// (DB, sandbox work dirs, export tarballs, host bind mounts) derives from
+	// them, and a relative path would otherwise mean "relative to the cwd" —
+	// the reason `./bin/engine` and `cd bin && ./engine` used two databases.
+	cfg.DBPath = resolvePath(cfg.DBPath, dotenvDir)
+	cfg.DataDir = resolvePath(cfg.DataDir, dotenvDir)
+
+	return cfg
+}
+
+// resolvePath makes p absolute, resolving a relative p against base (the
+// directory of the loaded .env, or the cwd when there is none).
+func resolvePath(p, base string) string {
+	if p == "" {
+		return p
+	}
+	if !filepath.IsAbs(p) {
+		if base == "" {
+			if wd, err := os.Getwd(); err == nil {
+				base = wd
+			}
+		}
+		p = filepath.Join(base, p)
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
+}
+
+// dotenvCandidates lists where a .env is looked for, in order of precedence.
+//
+// The cwd comes first so `go run ./cmd/engine` (which puts the binary in a
+// temp dir) still finds the project's .env; the executable's own directory and
+// its parent cover `./bin/engine` and `cd bin && ./engine`, which differ only
+// in cwd.
+func dotenvCandidates() []string {
+	var dirs []string
+	if wd, err := os.Getwd(); err == nil {
+		dirs = append(dirs, wd)
+	}
+	if exe, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		dir := filepath.Dir(exe)
+		dirs = append(dirs, dir, filepath.Dir(dir))
+	}
+
+	out := make([]string, 0, len(dirs))
+	seen := make(map[string]bool, len(dirs))
+	for _, d := range dirs {
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		out = append(out, filepath.Join(d, ".env"))
+	}
+	return out
+}
+
+// loadDotEnv applies the first .env it finds and returns the directory it
+// lives in ("" when none was found). Variables already present in the process
+// environment win, so an explicit ENGINE_DB_PATH=... or a container env_file
+// always takes precedence. Set ENGINE_SKIP_DOTENV=1 to disable the lookup.
+func loadDotEnv() string {
+	if v := os.Getenv("ENGINE_SKIP_DOTENV"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil && b {
+			return ""
+		}
+	}
+	for _, path := range dotenvCandidates() {
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		n, err := parseDotEnv(f)
+		f.Close()
+		if err != nil {
+			log.Printf("config: %s: %v", path, err)
+		}
+		log.Printf("config: loaded %s (%d vars)", path, n)
+		return filepath.Dir(path)
+	}
+	return ""
+}
+
+// parseDotEnv applies KEY=VALUE lines to the environment without overwriting
+// anything already set. It understands blank lines, `#` comments, an optional
+// `export ` prefix, and single- or double-quoted values.
+func parseDotEnv(r io.Reader) (int, error) {
+	sc := bufio.NewScanner(r)
+	applied := 0
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		if key == "" || strings.ContainsAny(key, " \t") {
+			continue
+		}
+		if len(val) >= 2 {
+			if q := val[0]; (q == '"' || q == '\'') && val[len(val)-1] == q {
+				val = val[1 : len(val)-1]
+			}
+		}
+		if _, exists := os.LookupEnv(key); exists {
+			continue
+		}
+		if err := os.Setenv(key, val); err != nil {
+			continue
+		}
+		applied++
+	}
+	return applied, sc.Err()
+}
+
+// InContainer reports whether the process is running inside a container.
+func InContainer() bool {
+	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(marker); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func getStr(key, def string) string {

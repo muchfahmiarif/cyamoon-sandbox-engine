@@ -47,10 +47,16 @@ RUN set -eux; \
         (cd /app && composer install --no-dev --optimize-autoloader --no-interaction --no-progress); \
     fi; \
     if [ -f /app/artisan ]; then \
+        mkdir -p /app/database; \
         touch /app/database/database.sqlite; \
         php /app/artisan migrate --force || true; \
+        php -r '$db=new PDO("sqlite:/app/database/database.sqlite");$db->exec("PRAGMA journal_mode=WAL");' || true; \
     fi
 `
+
+// sqliteDBPath is the explicit DB_DATABASE written into sandbox .env files —
+// relative to the Laravel app root, where database_path() resolves it.
+const sqliteDBPath = "database/database.sqlite"
 
 func (p *Publisher) PublishTemplate(ctx context.Context, slug string) error {
 	tpl, err := p.store.GetTemplateBySlug(slug)
@@ -92,9 +98,13 @@ func (p *Publisher) build(ctx context.Context, tpl *db.Template) {
 	}
 	appDir = flattenSingleDir(appDir)
 
-	if err := ensureEnv(appDir); err != nil {
+	envNote, err := ensureEnv(appDir)
+	if err != nil {
 		fail("prepare .env: " + err.Error())
 		return
+	}
+	if envNote != "" {
+		log.Printf("publish %s: %s", tpl.Slug, envNote)
 	}
 
 	// Assemble the build context: ctx/{Dockerfile, app/}
@@ -145,7 +155,7 @@ func (p *Publisher) build(ctx context.Context, tpl *db.Template) {
 		return
 	}
 	log.Printf("publish %s: image %s ready", tpl.Slug, tpl.Image)
-	_ = p.store.SetTemplateStatus(tpl.ID, "ready", "")
+	_ = p.store.SetTemplateStatus(tpl.ID, "ready", envNote)
 }
 
 // ---------------------------------------------------------------------------
@@ -169,7 +179,11 @@ func flattenSingleDir(dir string) string {
 
 // ensureEnv gives the app a workable .env: sqlite, file sessions, and an
 // APP_KEY — generated here so no artisan call is needed at publish time.
-func ensureEnv(appDir string) error {
+// Sandboxes are SQLite-only (no DB daemon runs in a trial), so a shipped
+// .env pointing at mysql is rewritten, not left to fail at trial time.
+// Returns a note when that happened; the publish flow surfaces it as the
+// template's status_message.
+func ensureEnv(appDir string) (note string, err error) {
 	envPath := filepath.Join(appDir, ".env")
 	if _, err := os.Stat(envPath); errors.Is(err, os.ErrNotExist) {
 		body := "APP_NAME=Trial\n" +
@@ -177,34 +191,62 @@ func ensureEnv(appDir string) error {
 			"APP_DEBUG=false\n" +
 			"APP_KEY=" + generateAppKey() + "\n" +
 			"DB_CONNECTION=sqlite\n" +
+			"DB_DATABASE=database/database.sqlite\n" +
 			"SESSION_DRIVER=file\n" +
 			"CACHE_STORE=file\n" +
 			"QUEUE_CONNECTION=sync\n" +
 			"LOG_CHANNEL=stack\n"
 		if err := os.WriteFile(envPath, []byte(body), 0o644); err != nil {
-			return err
+			return "", err
 		}
-		return nil
+		return "", nil
 	}
 	data, err := os.ReadFile(envPath)
 	if err != nil {
-		return err
+		return "", err
 	}
-	content := string(data)
-	var extra strings.Builder
+	lines := strings.Split(string(data), "\n")
+	rewrote := false
+	for i, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "DB_CONNECTION="):
+			if v := line[len("DB_CONNECTION="):]; v != "sqlite" {
+				lines[i] = "DB_CONNECTION=sqlite"
+				rewrote = true
+			}
+		case strings.HasPrefix(line, "DB_DATABASE="):
+			// Empty falls back to Laravel's default; a stale mysql db name
+			// would otherwise be resolved as a literal file path.
+			if v := strings.TrimSpace(line[len("DB_DATABASE="):]); v != "" && v != sqliteDBPath {
+				lines[i] = "DB_DATABASE=" + sqliteDBPath
+				rewrote = true
+			}
+		}
+	}
+	content := strings.Join(lines, "\n")
+	var extra []string
 	if !hasPrefixedKey(content, "APP_KEY=") || hasEmptyKey(content, "APP_KEY=") {
-		extra.WriteString("APP_KEY=" + generateAppKey() + "\n")
+		extra = append(extra, "APP_KEY="+generateAppKey())
 	}
 	if !hasPrefixedKey(content, "DB_CONNECTION=") {
-		extra.WriteString("DB_CONNECTION=sqlite\n")
+		extra = append(extra, "DB_CONNECTION=sqlite")
 	}
-	if extra.Len() == 0 {
-		return nil
+	if !hasPrefixedKey(content, "DB_DATABASE=") {
+		extra = append(extra, "DB_DATABASE="+sqliteDBPath)
 	}
-	if !strings.HasSuffix(content, "\n") {
-		content += "\n"
+	if len(extra) > 0 {
+		if !strings.HasSuffix(content, "\n") {
+			content += "\n"
+		}
+		content += strings.Join(extra, "\n") + "\n"
 	}
-	return os.WriteFile(envPath, []byte(content+extra.String()), 0o644)
+	if err := os.WriteFile(envPath, []byte(content), 0o644); err != nil {
+		return "", err
+	}
+	if rewrote {
+		note = "shipped .env pointed at a non-sqlite database; forced DB_CONNECTION=sqlite at publish"
+	}
+	return note, nil
 }
 
 func hasPrefixedKey(content, key string) bool {

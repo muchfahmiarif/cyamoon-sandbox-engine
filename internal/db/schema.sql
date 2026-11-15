@@ -1,4 +1,4 @@
--- schema v1: users, tokens, templates, nodes, sandboxes, exports.
+-- schema v2: users, tokens, templates, nodes, sandboxes, exports.
 -- Timestamps are Unix seconds.
 
 CREATE TABLE IF NOT EXISTS users (
@@ -26,6 +26,12 @@ CREATE TABLE IF NOT EXISTS templates (
         CHECK (status IN ('pending', 'building', 'ready', 'failed')),
     status_message TEXT NOT NULL DEFAULT '',
     price_cents INTEGER NOT NULL DEFAULT 0,
+    -- Storefront merchandising, synced FROM the cyamoon backend (see
+    -- internal/merchsync). `image` stays the runtime container image ref;
+    -- thumb_url is the storefront cover/screenshot. active=false hides the
+    -- template from listings without touching engine-owned status.
+    active INTEGER NOT NULL DEFAULT 1,
+    thumb_url TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );

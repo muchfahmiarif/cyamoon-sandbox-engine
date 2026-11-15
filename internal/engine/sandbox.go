@@ -23,9 +23,11 @@ import (
 // sandbox row. It returns the container ID and the loopback upstream
 // ("127.0.0.1:<port>") the edge proxy should route to.
 func (e *Engine) StartSandbox(ctx context.Context, sb *db.Sandbox, imageRef string) (containerID, upstream string, err error) {
-	if err := e.EnsureImage(ctx, imageRef); err != nil {
+	if err := e.EnsureImage(ctx, imageRef, func(p string) { e.SetPhase(sb.ID, p) }); err != nil {
+		e.ClearPhase(sb.ID)
 		return "", "", err
 	}
+	e.SetPhase(sb.ID, "starting container")
 
 	netRes, err := e.cli.NetworkCreate(ctx, networkName(sb.ID), network.CreateOptions{
 		Driver:  "bridge",
@@ -73,7 +75,7 @@ func (e *Engine) StartSandbox(ctx context.Context, sb *db.Sandbox, imageRef stri
 		},
 		Binds: []string{workDir + ":/work"},
 		PortBindings: nat.PortMap{
-			"8080/tcp": []nat.PortBinding{{HostIP: "127.0.0.1", HostPort: ""}},
+			"8080/tcp": []nat.PortBinding{{HostIP: e.bindHost, HostPort: ""}},
 		},
 	}
 
@@ -117,7 +119,7 @@ func (e *Engine) StartSandbox(ctx context.Context, sb *db.Sandbox, imageRef stri
 		_ = e.DestroySandbox(context.Background(), sb.ID)
 		return resp.ID, "", fmt.Errorf("container published no 8080 port")
 	}
-	return resp.ID, "127.0.0.1:" + port, nil
+	return resp.ID, e.upstreamHost() + ":" + port, nil
 }
 
 // DestroySandbox force-removes the container, its network and its on-disk
@@ -157,6 +159,7 @@ func (e *Engine) DestroySandbox(ctx context.Context, id string) error {
 	if err := e.store.MarkSandboxDestroyed(id); err != nil {
 		return err
 	}
+	e.ClearPhase(id)
 	log.Printf("sandbox %s destroyed", id)
 	return nil
 }
@@ -201,8 +204,9 @@ func (e *Engine) removeViaContainer(ctx context.Context, dir string) error {
 // EnsureImage verifies the template image exists on this node. Locally baked
 // images (publish flow) are guaranteed present; registry refs (prebuilt,
 // pushed from elsewhere) are pulled on demand so trial start stays
-// zero-config on a fresh node.
-func (e *Engine) EnsureImage(ctx context.Context, ref string) error {
+// zero-config on a fresh node. setPhase reports the visible "pulling image"
+// stage — the cached fast-path is too fast to be worth announcing.
+func (e *Engine) EnsureImage(ctx context.Context, ref string, setPhase func(string)) error {
 	imgs, err := e.cli.ImageList(ctx, image.ListOptions{
 		Filters: filters.NewArgs(filters.Arg("reference", ref)),
 	})
@@ -214,6 +218,7 @@ func (e *Engine) EnsureImage(ctx context.Context, ref string) error {
 	}
 	if strings.Contains(ref, "/") && !strings.HasPrefix(ref, "tpl/") {
 		log.Printf("image %q not local — pulling from registry", ref)
+		setPhase("pulling image")
 		rc, perr := e.cli.ImagePull(ctx, ref, image.PullOptions{})
 		if perr != nil {
 			return fmt.Errorf("pull %s: %w", ref, perr)
@@ -242,6 +247,7 @@ func (e *Engine) ProbeAsync(id, containerID, upstream string) {
 		url := "http://" + upstream + "/"
 		deadline := time.Now().Add(45 * time.Second)
 		client := &http.Client{Timeout: 2 * time.Second}
+		e.SetPhase(id, "checking app is up")
 		for {
 			resp, err := client.Get(url)
 			if err == nil {
@@ -252,6 +258,7 @@ func (e *Engine) ProbeAsync(id, containerID, upstream string) {
 				if err := e.store.SetSandboxStatus(id, "running"); err != nil {
 					log.Printf("sandbox %s: mark running: %v", id, err)
 				}
+				e.SetPhase(id, "serving")
 				log.Printf("sandbox %s is up at %s", id, url)
 				return
 			}

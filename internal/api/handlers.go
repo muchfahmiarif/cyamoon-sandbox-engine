@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"regexp"
 	"time"
@@ -13,7 +14,7 @@ import (
 // templates
 
 func (s *Server) handleListTemplates(w http.ResponseWriter, r *http.Request) {
-	tpls, err := s.store.ListTemplates()
+	tpls, err := s.templateSnapshot()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -22,6 +23,28 @@ func (s *Server) handleListTemplates(w http.ResponseWriter, r *http.Request) {
 		tpls = []db.Template{}
 	}
 	writeJSON(w, http.StatusOK, tpls)
+}
+
+// templateSnapshot serves the template listing from memory. The store's
+// change hook flips tplDirty on every templates-table write, so the listing
+// reloads exactly once after the next mutation instead of on every request.
+// On a transient SQLite read error the last good snapshot is served — the
+// listing is cosmetic, correctness resumes on the next mutation or restart.
+func (s *Server) templateSnapshot() ([]db.Template, error) {
+	if snap := s.tplSnap.Load(); snap != nil && !s.tplDirty.Load() {
+		return *snap, nil
+	}
+	tpls, err := s.store.ListTemplates()
+	if err != nil {
+		if snap := s.tplSnap.Load(); snap != nil {
+			log.Printf("api: template list reload failed, serving snapshot: %v", err)
+			return *snap, nil
+		}
+		return nil, err
+	}
+	s.tplSnap.Store(&tpls)
+	s.tplDirty.Store(false)
+	return tpls, nil
 }
 
 var slugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,40}$`)
@@ -108,7 +131,7 @@ func (s *Server) handleListSandboxes(w http.ResponseWriter, r *http.Request) {
 	if sbs == nil {
 		sbs = []db.Sandbox{}
 	}
-	writeJSON(w, http.StatusOK, sandboxViews(sbs, time.Now().Unix()))
+	writeJSON(w, http.StatusOK, sandboxViews(s, sbs, time.Now().Unix()))
 }
 
 type createSandboxReq struct {
@@ -174,7 +197,7 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	s.eng.ProbeAsync(sb.ID, containerID, upstream)
 
-	writeJSON(w, http.StatusCreated, sandboxView(sb, tpl.Slug, now))
+	writeJSON(w, http.StatusCreated, sandboxView(sb, tpl.Slug, now, s.eng.Phase(sb.ID)))
 }
 
 func (s *Server) handleGetSandbox(w http.ResponseWriter, r *http.Request) {
@@ -182,7 +205,7 @@ func (s *Server) handleGetSandbox(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, sandboxView(sb, sb.TemplateSlug, time.Now().Unix()))
+	writeJSON(w, http.StatusOK, sandboxView(sb, sb.TemplateSlug, time.Now().Unix(), s.eng.Phase(sb.ID)))
 }
 
 func (s *Server) handleDestroySandbox(w http.ResponseWriter, r *http.Request) {
@@ -343,27 +366,28 @@ type sandboxVM struct {
 	URL          string `json:"url"`
 	Upstream     string `json:"upstream"`
 	Status       string `json:"status"`
+	Phase        string `json:"phase,omitempty"` // transient stage telemetry, may be empty
 	CreatedAt    int64  `json:"created_at"`
 	TTLEndsAt    int64  `json:"ttl_ends_at"`
 	ExpiresInSec int64  `json:"expires_in_seconds"`
 }
 
-func sandboxView(sb *db.Sandbox, slug string, now int64) sandboxVM {
+func sandboxView(sb *db.Sandbox, slug string, now int64, phase string) sandboxVM {
 	remaining := sb.TTLEndsAt - now
 	if remaining < 0 {
 		remaining = 0
 	}
 	return sandboxVM{
 		ID: sb.ID, Template: slug, URL: sb.URL, Upstream: sb.Upstream,
-		Status: sb.Status, CreatedAt: sb.CreatedAt, TTLEndsAt: sb.TTLEndsAt,
-		ExpiresInSec: remaining,
+		Status: sb.Status, Phase: phase, CreatedAt: sb.CreatedAt,
+		TTLEndsAt: sb.TTLEndsAt, ExpiresInSec: remaining,
 	}
 }
 
-func sandboxViews(sbs []db.Sandbox, now int64) []sandboxVM {
+func sandboxViews(s *Server, sbs []db.Sandbox, now int64) []sandboxVM {
 	out := make([]sandboxVM, 0, len(sbs))
 	for i := range sbs {
-		out = append(out, sandboxView(&sbs[i], sbs[i].TemplateSlug, now))
+		out = append(out, sandboxView(&sbs[i], sbs[i].TemplateSlug, now, s.eng.Phase(sbs[i].ID)))
 	}
 	return out
 }

@@ -14,10 +14,14 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 type Store struct {
 	db *sql.DB
+
+	// Invoked after any write to the templates table so the API layer can
+	// drop its in-memory listing snapshot. Set via SetTemplatesChangedHook.
+	templatesChanged func()
 }
 
 func Open(path string) (*Store, error) {
@@ -58,8 +62,19 @@ func (s *Store) migrate() error {
 		if _, err := s.db.Exec(schemaSQL); err != nil {
 			return err
 		}
+		// schema.sql is written for the latest version — fresh installs skip
+		// the chained migrations below entirely.
+	} else if v < 2 {
+		// v1 -> v2: storefront merchandising columns (see internal/merchsync).
+		for _, stmt := range []string{
+			`ALTER TABLE templates ADD COLUMN active INTEGER NOT NULL DEFAULT 1`,
+			`ALTER TABLE templates ADD COLUMN thumb_url TEXT NOT NULL DEFAULT ''`,
+		} {
+			if _, err := s.db.Exec(stmt); err != nil {
+				return err
+			}
+		}
 	}
-	// Future versions chain here: v1 -> v2 -> ...
 	if _, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
 		return err
 	}

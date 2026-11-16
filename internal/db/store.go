@@ -547,9 +547,11 @@ func (s *Store) notifyTemplatesChanged() {
 
 // SyncMerch applies storefront merchandising from the cyamoon backend onto
 // matching template rows: name, price, thumb_url and active only — never
-// status/source_key/image, which stay engine-owned. Update-only by design:
-// slugs the engine doesn't know are skipped (new templates arrive via the
-// publish/prebuilt flows; a template must be runnable before it is listable).
+// status/source_key/image, which stay engine-owned. Templates absent from the
+// payload are pruned to active=0 so the sandbox listing mirrors the storefront
+// product list; slugs the storefront knows but the engine doesn't are skipped
+// (new templates arrive via the publish/prebuilt flows; a template must be
+// runnable before it is listable).
 //
 // Best-hit shape: one SELECT of the existing rows, an in-memory diff, then a
 // single transaction whose writes touch only changed fields — one fsync per
@@ -601,6 +603,28 @@ func (s *Store) SyncMerch(ctx context.Context, entries []MerchEntry) (int, error
 		}
 		changed++
 	}
+
+	// Prune: templates the storefront payload no longer mentions (product
+	// deleted or its slug retired) go inactive, so the sandbox listing always
+	// matches the storefront's product list. Only a successful 200 reaches
+	// this code, and a genuinely empty storefront list deactivates everything
+	// — that IS the source-of-truth contract.
+	known := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		known[e.Slug] = struct{}{}
+	}
+	for slug, cur := range current {
+		if _, ok := known[slug]; ok || !cur.Active {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE templates SET active = 0, updated_at = ? WHERE slug = ?`,
+			time.Now().Unix(), slug); err != nil {
+			return 0, err
+		}
+		changed++
+	}
+
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}

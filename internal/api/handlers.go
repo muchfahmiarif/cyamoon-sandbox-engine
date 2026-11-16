@@ -22,6 +22,18 @@ func (s *Server) handleListTemplates(w http.ResponseWriter, r *http.Request) {
 	if tpls == nil {
 		tpls = []db.Template{}
 	}
+	// Storefront-synced templates may be inactive (pruned/archived by the
+	// merchandising sync). Regular users see only active ones; admins see
+	// everything so they can debug a hidden template.
+	if u := userFrom(r.Context()); u == nil || !u.IsAdmin {
+		visible := make([]db.Template, 0, len(tpls))
+		for _, t := range tpls {
+			if t.Active {
+				visible = append(visible, t)
+			}
+		}
+		tpls = visible
+	}
 	writeJSON(w, http.StatusOK, tpls)
 }
 
@@ -152,6 +164,12 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	if tpl.Status != "ready" {
 		writeErr(w, http.StatusConflict, "template is not ready (status="+tpl.Status+")")
+		return
+	}
+	if !tpl.Active {
+		// Pruned/archived by the merchandising sync — the storefront no
+		// longer sells this template, so no new trials.
+		writeErr(w, http.StatusConflict, "template is not available")
 		return
 	}
 

@@ -71,7 +71,15 @@ func TestMigrationV1ToV2AndSyncMerch(t *testing.T) {
 		t.Fatalf("migrated row wrong: %+v", tpl)
 	}
 
-	// SyncMerch: one changed row updates, unknown slugs are skipped.
+	// A template the storefront no longer knows — it must get pruned.
+	if err := store.CreateTemplate(&Template{
+		Slug: "legacy-only", Name: "Legacy", Image: "legacy-img", SourceKey: "", Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// SyncMerch: one changed row updates, unknown payload slugs are skipped,
+	// and the template missing from the payload is pruned to inactive.
 	entries := []MerchEntry{
 		{Slug: "acorn-classic", Name: "Acorn Classic Dashboard", PriceCents: 1290000,
 			ThumbURL: "https://img.example/acorn.png", Active: true},
@@ -81,8 +89,8 @@ func TestMigrationV1ToV2AndSyncMerch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sync merch: %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("changed = %d, want 1 (unknown slug must be skipped)", n)
+	if n != 2 {
+		t.Fatalf("changed = %d, want 2 (acorn update + legacy prune)", n)
 	}
 
 	tpl, err = store.GetTemplateBySlug("acorn-classic")
@@ -96,6 +104,18 @@ func TestMigrationV1ToV2AndSyncMerch(t *testing.T) {
 	// Engine-owned fields untouched.
 	if tpl.Status != "ready" || tpl.Image != "muchfahmiarif/sbx-tpl-acorn-classic:v1" {
 		t.Fatalf("engine-owned fields were modified: %+v", tpl)
+	}
+	legacy, err := store.GetTemplateBySlug("legacy-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Active {
+		t.Fatal("template missing from the payload was not pruned")
+	}
+	// CreateTemplate inserts with the schema-default status; assert prune
+	// left it (and the image ref) untouched.
+	if legacy.Status != "pending" || legacy.Image != "legacy-img" {
+		t.Fatalf("prune modified engine-owned fields: %+v", legacy)
 	}
 
 	// Identical payload → zero writes.
